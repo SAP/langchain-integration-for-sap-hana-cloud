@@ -1,6 +1,7 @@
 """Test HANA vectorstore's internal embedding functionality."""
 
 import os
+import time
 from typing import Any, Generator
 
 import pytest
@@ -20,6 +21,19 @@ class Config:
 
 
 config = Config()
+
+# HANA caps VECTOR_EMBEDDING at 100 req/min (notably when a remote source is
+# present). Every test in this suite drives the in-database VECTOR_EMBEDDING
+# function, so sleep once after the whole suite to space it out from whatever
+# runs next and stay under the limit in CI.
+_RATE_LIMIT_SLEEP_SECONDS = 30
+
+
+@pytest.fixture(scope="module", autouse=True)
+def throttle_internal_embedding() -> Generator[None, None, None]:
+    """Sleep because of the rate limits for remote source model calls."""
+    yield
+    time.sleep(_RATE_LIMIT_SLEEP_SECONDS)
 
 
 def is_internal_embedding_available(

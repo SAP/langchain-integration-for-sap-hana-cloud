@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections.abc import AsyncGenerator, Generator
 from typing import Any, TypedDict
 
@@ -59,6 +60,13 @@ def setup_schema() -> Generator[None, None, None]:
     yield
     HanaTestUtils.drop_schema_if_exists(config.conn, config.schema_name)
     config.conn.close()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def throttle_internal_embedding() -> Generator[None, None, None]:
+    """Sleep because of the rate limits for remote source model calls."""
+    yield
+    time.sleep(30)
 
 
 def _unique_tables(conn: dbapi.Connection) -> _Tables:
