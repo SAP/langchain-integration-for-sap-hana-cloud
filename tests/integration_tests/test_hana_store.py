@@ -55,6 +55,13 @@ def setup_schema() -> Generator[None, None, None]:
     config.conn.close()
 
 
+@pytest.fixture(scope="module", autouse=True)
+def throttle_internal_embedding() -> Generator[None, None, None]:
+    """Sleep because of the rate limits for remote source model calls."""
+    yield
+    time.sleep(30)
+
+
 @pytest.fixture
 def store() -> Generator[HanaStore, None, None]:
     """A plain (no-index, no-TTL) sync store on a unique table set per test."""
