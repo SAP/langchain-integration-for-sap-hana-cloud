@@ -1,6 +1,8 @@
 """Test HANA vectorstore's internal embedding functionality."""
 
 import os
+import re
+import time
 from typing import Any, Generator
 
 import pytest
@@ -20,6 +22,123 @@ class Config:
 
 
 config = Config()
+
+# The rate limit for remote-source VECTOR_EMBEDDING calls is model-dependent.
+# Adjust this budget (calls per wall-clock minute) to match the limit of the
+# model configured in CI, until the VECTOR_EMBEDDING function provides a
+# configuration to do this internally.
+_REMOTE_CALLS_PER_MINUTE_BUDGET = 80
+
+_VE_CALL_RE = re.compile(r"VECTOR_EMBEDDING\s*\(([^)]*)\)", re.IGNORECASE)
+
+
+def _count_remote_ve(sql: str) -> int:
+    """Remote-source VECTOR_EMBEDDING calls in one statement (>= 4 args)."""
+    return sum(1 for m in _VE_CALL_RE.finditer(sql) if m.group(1).count(",") >= 3)
+
+
+class _RemoteCallBudget:
+    """Blocks so remote VECTOR_EMBEDDING calls stay within the per-minute budget."""
+
+    def __init__(self, budget: int) -> None:
+        self._budget = budget
+        self._minute = -1
+        self._used = 0
+
+    def consume(self, calls: int) -> None:
+        if calls <= 0:
+            return
+        while True:
+            now = time.time()
+            minute = int(now // 60)
+            if minute != self._minute:
+                self._minute = minute
+                self._used = 0
+            if self._used == 0 and calls > self._budget:
+                self._used = calls
+                return
+            if self._used + calls <= self._budget:
+                self._used += calls
+                return
+            time.sleep(60 - (now % 60) + 0.05)  # wait for the minute to reset
+
+
+# Global so the budget survives the per-combo reconnections (the quota is per
+# account and resets on the wall-clock minute).
+_remote_budget = _RemoteCallBudget(_REMOTE_CALLS_PER_MINUTE_BUDGET)
+
+
+class _ThrottledCursor:
+    """Cursor wrapper that charges remote VECTOR_EMBEDDING calls to the budget."""
+
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+        # map_merge embeds one row per text via MAP_MERGE; the row count surfaces
+        # only as the temp-table batch size, carried here until the MAP_MERGE.
+        self._pending_rows = 0
+        self._pending_remote = False
+
+    def execute(self, operation: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(operation, str):
+            upper = operation.upper()
+            if "CREATE FUNCTION" in upper:
+                self._pending_remote = _count_remote_ve(operation) > 0
+            elif "MAP_MERGE" in upper:
+                if self._pending_rows and self._pending_remote:
+                    _remote_budget.consume(self._pending_rows)
+                self._pending_rows = 0
+                self._pending_remote = False
+            else:
+                _remote_budget.consume(_count_remote_ve(operation))
+        return self._cursor.execute(operation, *args, **kwargs)
+
+    def executemany(self, operation: Any, seq_of_params: Any, *a: Any, **k: Any) -> Any:
+        if isinstance(operation, str):
+            try:
+                rows = len(seq_of_params)
+            except TypeError:
+                seq_of_params = list(seq_of_params)
+                rows = len(seq_of_params)
+            remote = _count_remote_ve(operation)
+            if remote:
+                _remote_budget.consume(remote * rows)
+            elif rows:
+                self._pending_rows = rows
+        return self._cursor.executemany(operation, seq_of_params, *a, **k)
+
+    # Protocol dunders must be on the class; __getattr__ is bypassed for them.
+    def __enter__(self) -> "_ThrottledCursor":
+        self._cursor.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._cursor.__exit__(*exc)
+
+    def __iter__(self) -> Any:
+        return iter(self._cursor)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+class _ThrottledConnection:
+    """Connection wrapper whose cursors enforce the remote-call budget."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def cursor(self, *args: Any, **kwargs: Any) -> _ThrottledCursor:
+        return _ThrottledCursor(self._conn.cursor(*args, **kwargs))
+
+    def __enter__(self) -> "_ThrottledConnection":
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        return self._conn.__exit__(*exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
 
 
 def is_internal_embedding_available(
@@ -191,7 +310,8 @@ def setup_connection(
     if vectoroutputtype_param is not None:
         conn_params["vectoroutputtype"] = vectoroutputtype_param
 
-    config.conn = dbapi.connect(**conn_params)
+    # Throttle remote VECTOR_EMBEDDING calls to stay under the rate limit.
+    config.conn = _ThrottledConnection(dbapi.connect(**conn_params))  # type: ignore[assignment]
     config.embedding = HanaInternalEmbeddings(**embedding_param)
 
     if not is_internal_embedding_available(config.conn, config.embedding):
