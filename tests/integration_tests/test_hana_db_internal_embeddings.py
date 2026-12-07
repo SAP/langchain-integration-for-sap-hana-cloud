@@ -23,9 +23,10 @@ class Config:
 
 config = Config()
 
-# Limit remote-source VECTOR_EMBEDDING calls to this many per wall-clock minute
-# (under HANA's 100/min cap) until this is implemented internally, to avoid
-# rate-limit errors in CI.
+# The rate limit for remote-source VECTOR_EMBEDDING calls is model-dependent.
+# Adjust this budget (calls per wall-clock minute) to match the limit of the
+# model configured in CI, until the VECTOR_EMBEDDING function provides a
+# configuration to do this internally.
 _REMOTE_CALLS_PER_MINUTE_BUDGET = 80
 
 _VE_CALL_RE = re.compile(r"VECTOR_EMBEDDING\s*\(([^)]*)\)", re.IGNORECASE)
